@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "DeskEasy",
-  "version": "1.0.4",
-  "version_name": "1.0.4",
+  "version": "1.0.5",
+  "version_name": "1.0.5",
   "description": "Toolkit for Frappe & ERPNext v15/v16: X-Ray, Glance preview, AI Magic Filler, Data Teleport, Quick Customize and more.",
   "icons": { "16": "icon-16.png", "48": "icon-48.png", "128": "icon.png" },
   "permissions": ["activeTab", "storage"],

@@ -70,6 +70,14 @@ Move data between instances (e.g., Production to Local) without CSV imports.
 
 If some records already exist on the target site, DeskEasy tells you which ones and lets you **Skip** them, **Update existing** (child tables are replaced), or **Insert as new copy**.
 
+**Linked records come along.** When you copy, DeskEasy also grabs the masters your records point to (Item, Item Group, UOM, Price List, Supplier Group and so on, up to three levels deep). On paste, the ones the target site doesn't have are created first, in the right order. Suppliers and customers come along when both sites name them by supplier or customer name. Users, roles, companies, accounts, cost centers, warehouses and transactions are never created this way.
+
+Anything still missing shows up in one list before a single record is written. For each one choose **Map to existing**, **Leave empty** or **Skip records using it**. Leaving a mandatory field in a table row empty drops that row. Created the missing record in another tab? Click **Check again**. Company links, child rows included, always point to the target site's default company.
+
+If the target site still rejects a record (for example a custom rule that needs a field the source site doesn't have), click **Open in form**. The record opens as a filled-in new form; fix it, save, and the paste carries on.
+
+**Settings too.** On any settings page (Selling Settings, Stock Settings, System Settings and the like) the Teleport menu has **Copy Settings** and **Paste Settings**. Paste shows only the settings that differ, side by side, so you can untick the ones to keep. Linked records are created, mapped or left empty the same way as above. Handy for keeping dev, staging, QA and production in step. Passwords and attachments are never copied.
+
 Also lets you download the selected rows as CSV or JSON.
 
 ### 6. 🔗 Link Peek
