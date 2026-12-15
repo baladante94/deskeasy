@@ -955,11 +955,21 @@
             return copy;
         },
 
+        // Any field definition (a record with fieldtype + options, like Custom Field or DocField):
+        // for a Link or Table its Options names a DocType, even though Options is plain text.
+        optionsDocType: function(rowType, df, row) {
+            if (df.fieldname !== 'options' || !row.options || !['Link', 'Table', 'Table MultiSelect'].includes(row.fieldtype)) return null;
+            const meta = frappe.get_meta(rowType);
+            return meta && meta.fields.some(f => f.fieldname === 'fieldtype') ? String(row.options).trim() : null;
+        },
+
         // Calls fn for every filled Link / Dynamic Link in a record and its child rows.
         eachLink: function(doc, doctype, fn) {
             const STRIPPED = new Set(['workflow_state', 'amended_from', 'old_parent']);
             const walk = (row, rowType, table, tableLabel) => frappe.get_meta(rowType).fields.forEach(df => {
                 if (df.fieldtype === 'Table' || df.fieldtype === 'Table MultiSelect') { (row[df.fieldname] || []).forEach(child => walk(child, df.options, row[df.fieldname], df.label || df.fieldname)); return; }
+                const docRef = this.optionsDocType(rowType, df, row);
+                if (docRef) { fn({ ...df, reqd: 1 }, docRef, 'DocType', row, table, tableLabel); return; }
                 if (df.fieldtype !== 'Link' && df.fieldtype !== 'Dynamic Link') return;
                 const value = row[df.fieldname];
                 const target = df.fieldtype === 'Link' ? df.options : row[df.options];
@@ -1183,7 +1193,8 @@
                     changes = [];
                     rows.forEach(r => {
                         const f = byKey.get(r.field.get_value());
-                        if (!f || !r.value) return;
+                        // Picking a field alone changes nothing; it applies once a value is set.
+                        if (!f || !r.value || !r.touched) return;
                         const when = r.when.get_value() || '';
                         changes.push({ key: f.key, table: f.table, fieldname: f.df.fieldname, onlyWhen: when !== '', when: when === '__empty__' ? '' : when, value: this.readEditor(r.value, f.df) });
                     });
@@ -1196,7 +1207,7 @@
                     }));
                 };
                 const linkKey = (target, v) => `${target}\u0000${v}`;
-                const targetOf = (f, doc) => f.df.fieldtype === 'Link' ? f.df.options : f.df.fieldtype === 'Dynamic Link' ? doc[f.df.options] : null;
+                const targetOf = (f, doc) => f.df.fieldtype === 'Link' ? f.df.options : f.df.fieldtype === 'Dynamic Link' ? doc[f.df.options] : (!f.table && this.optionsDocType(doctype, f.df, doc) ? 'DocType' : null);
                 const cellHtml = (f, i) => {
                     const v = work[i][f.df.fieldname];
                     if (f.df.fieldtype === 'Check') return +v ? '✓' : '';
@@ -1270,9 +1281,9 @@
                     if (td.classList.contains('fp-g-edit')) return;
                     const f = byKey.get(td.dataset.f), i = +td.dataset.i;
                     td.classList.add('fp-g-edit'); td.innerHTML = '';
-                    // A Dynamic Link cell searches the doctype its row points to.
+                    // Dynamic Links and a field definition's Options search the doctype they point to.
                     const t = targetOf(f, work[i]);
-                    const df = f.df.fieldtype === 'Dynamic Link' && t ? { ...this.editorDf(f.df), fieldtype: 'Link', options: t, only_select: 1 } : this.editorDf(f.df);
+                    const df = t && f.df.fieldtype !== 'Link' ? { ...this.editorDf(f.df), fieldtype: 'Link', options: t, only_select: 1 } : this.editorDf(f.df);
                     const ctl = frappe.ui.form.make_control({ parent: $(td), df, render_input: true });
                     const current = work[i][f.df.fieldname];
                     // Text cells open empty with the old value as a hint, so typing replaces it like a spreadsheet.
@@ -1316,13 +1327,14 @@
                     const r = { $row };
                     const refresh = () => {
                         const f = byKey.get(r.field.get_value());
-                        $row.find('.c-when, .c-value').empty(); r.when = r.value = null;
+                        $row.find('.c-when, .c-value').empty(); r.when = r.value = null; r.touched = false;
                         if (!f) return changed();
                         const m = counts(f);
                         const unit = f.table ? 'row(s)' : 'record(s)';
                         const whenOpts = [{ label: `Any value (${[...m.values()].reduce((a, b) => a + b, 0)} ${unit})`, value: '' }, ...[...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 50).map(([v, n]) => ({ label: `${v} (${n})`, value: v === '(empty)' ? '__empty__' : v }))];
                         r.when = frappe.ui.form.make_control({ parent: $row.find('.c-when'), df: { fieldtype: 'Select', fieldname: 'when', options: whenOpts, onchange: changed }, render_input: true });
-                        r.value = frappe.ui.form.make_control({ parent: $row.find('.c-value'), df: { ...this.editorDf(f.df), onchange: changed }, render_input: true });
+                        r.value = frappe.ui.form.make_control({ parent: $row.find('.c-value'), df: { ...this.editorDf(f.df), onchange: () => { r.touched = true; changed(); } }, render_input: true });
+                        r.value.$input.on('input', () => { r.touched = true; });
                         if (f.table) $row.find('.c-when').append(`<div class="fp-chg-count">Applies to rows in ${esc(f.label.split(' › ')[0])}</div>`);
                         changed();
                     };
