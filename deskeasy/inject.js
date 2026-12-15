@@ -987,60 +987,358 @@
             if (doctype !== docs[0].doctype) { frappe.msgprint(`⚠️ Mismatch! Clipboard: ${docs[0].doctype}`); return; }
 
             await this.loadPartyNaming();
-            const { names: localNames, labels } = await this.matchExisting(doctype, docs, frappe.defaults.get_user_default("Company") || frappe.defaults.get_default("company"));
-            const existing = docs.filter(d => localNames.has(d)).map(d => labels.get(d));
+            await this.loadMeta(doctype);
+            const defaultCompany = frappe.defaults.get_user_default("Company") || frappe.defaults.get_default("company");
+            const localized = docs.map(doc => this.withLocalCompany(doc, defaultCompany));
+            const picked = await this.askPasteChanges(doctype, localized, deps);
+            if (!picked) return;
+            const work = picked.docs;
+            // A company the user picked wins over this site's default.
+            const localCompany = picked.company ? null : defaultCompany;
 
-            const fields = [{ fieldtype: 'HTML', options: `<p>Paste <b>${docs.length}</b> ${frappe.utils.escape_html(doctype)} record(s) into this site.</p>` }];
-            if (existing.length) {
-                const preview = existing.slice(0, 5).map(n => frappe.utils.escape_html(n)).join(', ') + (existing.length > 5 ? ', …' : '');
-                fields.push({ fieldtype: 'HTML', options: `<p style="color:var(--orange-600)">⚠️ ${existing.length} already exist here: ${preview}</p>` });
-                fields.push({
-                    label: 'For records that already exist', fieldname: 'on_existing', fieldtype: 'Select',
-                    options: ['Skip', 'Update existing', 'Insert as new copy'], default: 'Skip',
-                    description: 'Update overwrites the existing record with the copied values (child tables are replaced).'
-                });
+            const { names: localNames, labels } = await this.matchExisting(doctype, work, localCompany || work[0].company);
+            const existing = work.filter(d => localNames.has(d)).map(d => labels.get(d));
+            const onExisting = existing.length ? await this.askExisting(existing) : 'Skip';
+            if (!onExisting) return;
+
+            const result = { inserted: 0, updated: 0, skipped: 0, created: 0 };
+            const queue = [];
+            for (const copy of work) {
+                if (localNames.has(copy) && onExisting === 'Skip') { result.skipped++; continue; }
+                queue.push({ copy, isNew: !localNames.has(copy), updates: localNames.has(copy) && onExisting === 'Update existing' ? localNames.get(copy) : null });
             }
-
-            const d = new frappe.ui.Dialog({
-                title: '📦 Teleport Paste',
-                fields,
-                primary_action_label: 'Paste',
-                primary_action: async (values) => {
-                    d.hide();
-                    const onExisting = values.on_existing || 'Skip';
-                    const localCompany = frappe.defaults.get_user_default("Company") || frappe.defaults.get_default("company");
-                    const result = { inserted: 0, updated: 0, skipped: 0, created: 0 };
-                    const queue = [];
-                    for (const doc of docs) {
-                        if (localNames.has(doc) && onExisting === 'Skip') { result.skipped++; continue; }
-                        const copy = this.withLocalCompany(doc, localCompany);
-                        queue.push({ copy, isNew: !localNames.has(doc), updates: onExisting === 'Update existing' ? localNames.get(doc) : null });
-                    }
-                    const ready = await this.resolveMissingLinks(doctype, queue, deps, localCompany);
-                    if (!ready) { frappe.show_alert('Paste cancelled, nothing was written.'); return; }
-                    frappe.show_alert('🚀 Processing...');
-                    for (const item of ready) {
-                        if (item.updates) {
-                            if (await this.updateWithRetry({ ...item.copy, name: item.updates }, localCompany)) result.updated++;
-                            continue;
-                        }
-                        const newDoc = this.cleanDoc(item.copy, localCompany);
-                        // Frappe only honours a given name for Prompt naming, so keeping it is harmless otherwise.
-                        if (item.isNew) newDoc.name = item.copy.name;
-                        if (await this.insertWithRetry(newDoc)) result[item.dep ? 'created' : 'inserted']++;
-                    }
-                    const parts = [];
-                    if (result.inserted) parts.push(`Inserted ${result.inserted}`);
-                    if (result.updated) parts.push(`Updated ${result.updated}`);
-                    if (result.created) parts.push(`Created ${result.created} linked record(s)`);
-                    if (result.skipped) parts.push(`Skipped ${result.skipped} existing`);
-                    const readyMain = ready.filter(i => !i.dep).length;
-                    if (queue.length > readyMain) parts.push(`Skipped ${queue.length - readyMain} with missing links`);
-                    frappe.msgprint(`✅ ${parts.join(', ') || 'Nothing pasted'}.`);
-                    window.cur_list.refresh();
+            const ready = await this.resolveMissingLinks(doctype, queue, deps, defaultCompany);
+            if (!ready) { frappe.show_alert('Paste cancelled, nothing was written.'); return; }
+            frappe.show_alert('🚀 Processing...');
+            for (const item of ready) {
+                const company = item.dep ? defaultCompany : localCompany;
+                if (item.updates) {
+                    if (await this.updateWithRetry({ ...item.copy, name: item.updates }, company)) result.updated++;
+                    continue;
                 }
+                const newDoc = this.cleanDoc(item.copy, company);
+                // Frappe only honours a given name for Prompt naming, so keeping it is harmless otherwise.
+                if (item.isNew) newDoc.name = item.copy.name;
+                if (await this.insertWithRetry(newDoc)) result[item.dep ? 'created' : 'inserted']++;
+            }
+            const parts = [];
+            if (result.inserted) parts.push(`Inserted ${result.inserted}`);
+            if (result.updated) parts.push(`Updated ${result.updated}`);
+            if (result.created) parts.push(`Created ${result.created} linked record(s)`);
+            if (result.skipped) parts.push(`Skipped ${result.skipped} existing`);
+            const readyMain = ready.filter(i => !i.dep).length;
+            if (queue.length > readyMain) parts.push(`Skipped ${queue.length - readyMain} with missing links`);
+            frappe.msgprint(`✅ ${parts.join(', ') || 'Nothing pasted'}.`);
+            window.cur_list.refresh();
+        },
+
+        askExisting: function(existing) {
+            const esc = frappe.utils.escape_html;
+            const preview = existing.slice(0, 5).map(n => esc(n)).join(', ') + (existing.length > 5 ? ', …' : '');
+            return new Promise(resolve => {
+                const d = new frappe.ui.Dialog({
+                    title: '📦 Teleport Paste',
+                    fields: [
+                        { fieldtype: 'HTML', options: `<p style="color:var(--orange-600)">⚠️ ${existing.length} already exist here: ${preview}</p>` },
+                        { label: 'For records that already exist', fieldname: 'on_existing', fieldtype: 'Select', options: ['Skip', 'Update existing', 'Insert as new copy'], default: 'Skip',
+                          description: 'Update overwrites the existing record with the copied values (child tables are replaced).' }
+                    ],
+                    primary_action_label: 'Paste',
+                    primary_action: values => { resolve(values.on_existing || 'Skip'); d.hide(); }
+                });
+                d.onhide = () => resolve(null);
+                d.show();
             });
-            d.show();
+        },
+
+        // Fields a paste can overwrite: the record's own, then each child table's columns.
+        changeableFields: function(doctype) {
+            const SKIP = new Set(['Table', 'Table MultiSelect', 'HTML', 'Button', 'Section Break', 'Column Break', 'Tab Break', 'Fold', 'Heading', 'Image', 'Attach', 'Attach Image', 'Signature', 'Geolocation', 'Password', 'Barcode']);
+            const usable = df => df.fieldname && !SKIP.has(df.fieldtype) && !df.read_only && !df.is_virtual && !['naming_series', 'amended_from', 'workflow_state'].includes(df.fieldname);
+            const label = df => __(df.label || df.fieldname);
+            const list = [];
+            const meta = frappe.get_meta(doctype);
+            meta.fields.filter(usable).forEach(df => list.push({ key: df.fieldname, df, label: label(df) }));
+            meta.fields.filter(df => df.fieldtype === 'Table').forEach(t => {
+                const child = frappe.get_meta(t.options);
+                if (child) child.fields.filter(usable).forEach(df => list.push({ key: `${t.fieldname}.${df.fieldname}`, table: t.fieldname, df, label: `${label(t)} › ${label(df)}` }));
+            });
+            return list;
+        },
+
+        changeTargets: function(doc, f) {
+            return f.table ? (doc[f.table] || []) : [doc];
+        },
+
+        sameValue: function(a, b) {
+            const blank = v => v === null || v === undefined || v === '';
+            return blank(a) ? blank(b) : String(a) === String(b);
+        },
+
+        applyChanges: function(doctype, docs, changes) {
+            const autoname = String(frappe.get_meta(doctype).autoname || '');
+            return docs.map(doc => {
+                const copy = JSON.parse(JSON.stringify(doc));
+                changes.forEach(c => this.changeTargets(copy, c).forEach(row => {
+                    if (c.onlyWhen && !this.sameValue(row[c.fieldname], c.when)) return;
+                    row[c.fieldname] = c.value;
+                    // The record is named after this field, so match and insert under the new name.
+                    if (!c.table && autoname === `field:${c.fieldname}`) copy.name = c.value;
+                }));
+                return copy;
+            });
+        },
+
+        // Editor settings for a field: the field's own type, minus everything that would hide or lock it.
+        editorDf: function(df) {
+            const out = { ...df, fieldname: 'value', label: '', reqd: 0, read_only: 0, hidden: 0, depends_on: '', mandatory_depends_on: '', read_only_depends_on: '', fetch_from: '', default: '', description: '' };
+            if (out.fieldtype === 'Dynamic Link') { out.fieldtype = 'Data'; out.options = ''; }
+            if (out.fieldtype === 'Link') out.only_select = 1;
+            if (['Small Text', 'Text', 'Long Text', 'Text Editor', 'Code', 'HTML Editor', 'Markdown Editor', 'JSON'].includes(out.fieldtype)) out.fieldtype = 'Data';
+            return out;
+        },
+
+        // Link controls validate on set_value and could wipe a value this site doesn't have yet.
+        setEditor: function(ctl, df, value) {
+            if (df.fieldtype === 'Link' || df.fieldtype === 'Dynamic Link') ctl.set_input(value || ''); else ctl.set_value(value ?? '');
+        },
+        readEditor: function(ctl, df) {
+            if (df.fieldtype === 'Link' || df.fieldtype === 'Dynamic Link') return ctl.$input.val() || '';
+            const v = ctl.get_value();
+            return v ?? '';
+        },
+
+        askPasteChanges: function(doctype, docs, deps = []) {
+            const esc = frappe.utils.escape_html;
+            const meta = frappe.get_meta(doctype);
+            const autoname = String(meta.autoname || '');
+            const fields = this.changeableFields(doctype);
+            const byKey = new Map(fields.map(f => [f.key, f]));
+            const blank = v => v === null || v === undefined || v === '';
+            const shown = v => blank(v) ? '(empty)' : String(v);
+            const filled = (f, d) => !blank(d[f.df.fieldname]) && !((f.df.fieldtype === 'Check' || frappe.model.numeric_fieldtypes.includes(f.df.fieldtype)) && !+d[f.df.fieldname]);
+            const include = docs.map(() => true);
+            const edits = docs.map(() => ({}));
+            const linkSeen = new Map();
+            const bundled = new Set(deps.map(dep => `${dep.doctype}\u0000${dep.name}`));
+            const rows = [];
+            let changes = [], work = docs, cols = [], filter = '';
+            const css = `<style>
+                .fp-chg-head,.fp-chg-row{display:grid;grid-template-columns:1.3fr 1fr 1.3fr 28px;gap:8px;align-items:start}
+                .fp-chg-head{font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.03em;margin-bottom:4px}
+                .fp-chg-row{padding:6px 0;border-top:1px solid var(--border-color)}
+                .fp-chg-row .frappe-control,.fp-g-table .frappe-control{margin-bottom:0}
+                .fp-chg-row .control-label,.fp-g-table .control-label,.fp-g-table .help-box{display:none}
+                .fp-chg-count{font-size:11px;color:var(--text-muted);margin-top:2px}
+                .fp-chg-del{border:0;background:none;color:var(--text-muted);font-size:16px;line-height:30px;cursor:pointer}
+                .fp-sec{font-weight:600;margin:14px 0 2px}
+                .fp-g-wrap{max-height:48vh;overflow:auto;border:1px solid var(--border-color);border-radius:6px}
+                .fp-g-table{border-collapse:separate;border-spacing:0;font-size:12px;min-width:100%}
+                .fp-g-table th,.fp-g-table td{padding:5px 8px;border-bottom:1px solid var(--border-color);border-right:1px solid var(--border-color);white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis;background:var(--fg-color,#fff)}
+                .fp-g-table thead th{position:sticky;top:0;z-index:2;font-weight:600;vertical-align:bottom}
+                .fp-g-table thead th small{display:block;font-weight:400;font-size:10px;color:var(--text-muted)}
+                .fp-g-table .fp-g-pin{position:sticky;left:0;z-index:1}
+                .fp-g-table .fp-g-pin2{position:sticky;left:34px;z-index:1;font-weight:500}
+                .fp-g-table thead .fp-g-pin,.fp-g-table thead .fp-g-pin2{z-index:3}
+                .fp-g-cell{cursor:text}
+                .fp-g-cell:hover{box-shadow:inset 0 0 0 1px var(--primary,#2490ef)}
+                .fp-g-cell.fp-g-edit{max-width:none;min-width:220px;padding:2px;overflow:visible}
+                .fp-g-table td.fp-g-chg{background:rgba(255,193,7,.18)}
+                .fp-g-miss{color:var(--red-600,#e24c4c);text-decoration:underline dotted}
+                .fp-g-empty{color:var(--text-light,#aaa)}
+                .fp-g-new{color:var(--green-600,#2f9d58);text-decoration:underline dotted}
+                .fp-g-off td:not(.fp-g-pin){opacity:.4}
+            </style>`;
+
+            return new Promise(resolve => {
+                let done = false;
+                const d = new frappe.ui.Dialog({
+                    title: '📦 Teleport Paste',
+                    size: 'extra-large',
+                    fields: [{ fieldtype: 'HTML', fieldname: 'body', options: css
+                        + `<p>Review <b>${docs.length}</b> ${esc(doctype)} record(s) before they go into this site.</p>`
+                        + `<div class="fp-sec">Change a field in every record <span class="text-muted" style="font-weight:400">(optional)</span></div>`
+                        + `<div class="text-muted small" style="margin-bottom:8px">For example a different user, warehouse or date, in one go. Child table columns are listed too. Leave the value empty to clear the field.</div>`
+                        + `<div class="fp-chg-head" style="display:none"><div>Field</div><div>Only where it is</div><div>Set to</div><div></div></div><div class="fp-chg-rows"></div>`
+                        + `<button type="button" class="btn btn-xs btn-default fp-chg-add" style="margin-top:6px">+ Change a field</button>`
+                        + `<div class="fp-sec" style="display:flex;align-items:center;gap:10px">Records <input type="search" class="form-control input-xs fp-g-search" placeholder="Filter records…" style="max-width:240px;font-weight:400"></div>`
+                        + `<div class="text-muted small" style="margin-bottom:8px">Click a cell to edit it. Link cells search this site. <span class="fp-g-new">Green</span> values came with the copy and will be created. <span class="fp-g-miss">Red</span> values don't exist on this site; you'll choose what to do with them next. Untick a record to leave it out.</div>`
+                        + `<div class="fp-g-wrap"></div><div class="text-muted small fp-g-sum" style="margin-top:6px"></div>` }],
+                    primary_action_label: 'Continue',
+                    primary_action: () => {
+                        for (const c of changes) {
+                            const f = byKey.get(c.key);
+                            if (f.df.reqd && !f.table && blank(c.value) && f.df.fieldtype !== 'Check') { frappe.msgprint(`${esc(f.label)} is mandatory, so give it a value.`); return; }
+                        }
+                        const out = work.filter((_, i) => include[i]);
+                        if (!out.length) { frappe.msgprint('Tick at least one record to paste.'); return; }
+                        const company = changes.some(c => !c.table && c.fieldname === 'company') || edits.some(e => 'company' in e);
+                        done = true; d.hide(); resolve({ docs: out, company });
+                    }
+                });
+                d.onhide = () => { if (!done) resolve(null); };
+                const $w = d.fields_dict.body.$wrapper;
+
+                const readChanges = () => {
+                    changes = [];
+                    rows.forEach(r => {
+                        const f = byKey.get(r.field.get_value());
+                        if (!f || !r.value) return;
+                        const when = r.when.get_value() || '';
+                        changes.push({ key: f.key, table: f.table, fieldname: f.df.fieldname, onlyWhen: when !== '', when: when === '__empty__' ? '' : when, value: this.readEditor(r.value, f.df) });
+                    });
+                };
+                const build = () => {
+                    work = this.applyChanges(doctype, docs, changes);
+                    work.forEach((doc, i) => Object.entries(edits[i]).forEach(([fn, v]) => {
+                        doc[fn] = v;
+                        if (autoname === `field:${fn}`) doc.name = v;
+                    }));
+                };
+                const linkKey = (target, v) => `${target}\u0000${v}`;
+                const targetOf = (f, doc) => f.df.fieldtype === 'Link' ? f.df.options : f.df.fieldtype === 'Dynamic Link' ? doc[f.df.options] : null;
+                const cellHtml = (f, i) => {
+                    const v = work[i][f.df.fieldname];
+                    if (f.df.fieldtype === 'Check') return +v ? '✓' : '';
+                    if (blank(v)) return '<span class="fp-g-empty">–</span>';
+                    const t = targetOf(f, work[i]);
+                    const miss = t && linkSeen.get(linkKey(t, v)) === false;
+                    const comes = miss && bundled.has(linkKey(t, v));
+                    return `<span class="${comes ? 'fp-g-new' : miss ? 'fp-g-miss' : ''}" title="${esc(String(v))}${comes ? ' (came with the copy, will be created)' : miss ? ' (not on this site)' : ''}">${esc(String(v))}</span>`;
+                };
+                const checkLinks = async () => {
+                    const want = new Map();
+                    cols.forEach(f => work.forEach(doc => {
+                        const v = doc[f.df.fieldname], t = targetOf(f, doc);
+                        if (t && !blank(v) && !linkSeen.has(linkKey(t, v))) (want.get(t) || want.set(t, new Set()).get(t)).add(String(v));
+                    }));
+                    if (!want.size) return;
+                    await Promise.all([...want].map(async ([target, vals]) => {
+                        const list = [...vals];
+                        let found = [];
+                        try { found = await frappe.db.get_list(target, { filters: { name: ['in', list] }, pluck: 'name', limit: list.length }); }
+                        catch (e) { list.forEach(v => linkSeen.set(linkKey(target, v), true)); return; }
+                        const have = new Set(found.map(String));
+                        list.forEach(v => linkSeen.set(linkKey(target, v), have.has(v)));
+                    }));
+                    paintCells();
+                };
+                const summary = () => {
+                    const n = include.filter(Boolean).length;
+                    let edited = 0, missing = 0;
+                    const coming = new Set();
+                    // Child table changes have no grid column, so count the rows they touch.
+                    new Set(changes.filter(c => c.table).map(c => c.key)).forEach(key => {
+                        const c = changes.find(x => x.key === key);
+                        work.forEach((doc, i) => (doc[c.table] || []).forEach((row, j) => { if (!this.sameValue(row[c.fieldname], ((docs[i][c.table] || [])[j] || {})[c.fieldname])) edited++; }));
+                    });
+                    work.forEach((doc, i) => cols.forEach(f => {
+                        if (!this.sameValue(doc[f.df.fieldname], docs[i][f.df.fieldname])) edited++;
+                        const t = targetOf(f, doc);
+                        const k = t && linkKey(t, doc[f.df.fieldname]);
+                        if (t && include[i] && !blank(doc[f.df.fieldname]) && linkSeen.get(k) === false) { if (bundled.has(k)) coming.add(k); else missing++; }
+                    }));
+                    $w.find('.fp-g-sum').text(`Pasting ${n} of ${docs.length} record(s). ${edited} value(s) changed.` + (coming.size ? ` ${coming.size} linked record(s) will be created.` : '') + (missing ? ` ${missing} value(s) not on this site.` : ''));
+                    d.set_primary_action(`Continue with ${n}`, d.primary_action);
+                };
+                const paintCells = () => {
+                    $w.find('td.fp-g-cell:not(.fp-g-edit)').each((_, td) => {
+                        const f = byKey.get(td.dataset.f), i = +td.dataset.i;
+                        td.innerHTML = cellHtml(f, i);
+                        td.classList.toggle('fp-g-chg', !this.sameValue(work[i][f.df.fieldname], docs[i][f.df.fieldname]));
+                    });
+                    summary();
+                };
+                const render = () => {
+                    build();
+                    const keep = new Set(cols.map(f => f.key));
+                    cols = fields.filter(f => !f.table && (keep.has(f.key) || work.some(doc => filled(f, doc)) || edits.some(e => f.df.fieldname in e)));
+                    const titleOf = (doc, i) => (meta.title_field && docs[i][meta.title_field]) || docs[i].name || `#${i + 1}`;
+                    const head = `<tr><th class="fp-g-pin"><input type="checkbox" class="fp-g-all" ${include.every(Boolean) ? 'checked' : ''}></th><th class="fp-g-pin2">Record</th>`
+                        + cols.map(f => `<th title="${esc(f.label)}">${esc(f.label)}<small>${esc(f.df.fieldname)}</small></th>`).join('') + '</tr>';
+                    const body = work.map((doc, i) => {
+                        const title = String(titleOf(doc, i));
+                        const hide = filter && !`${title} ${cols.map(f => doc[f.df.fieldname] ?? '').join(' ')}`.toLowerCase().includes(filter);
+                        return `<tr class="${include[i] ? '' : 'fp-g-off'}" data-i="${i}" style="${hide ? 'display:none' : ''}"><td class="fp-g-pin"><input type="checkbox" class="fp-g-pick" data-i="${i}" ${include[i] ? 'checked' : ''}></td><td class="fp-g-pin2" title="${esc(title)}">${esc(title)}</td>`
+                            + cols.map(f => `<td class="fp-g-cell" data-i="${i}" data-f="${esc(f.key)}"></td>`).join('') + '</tr>';
+                    }).join('');
+                    $w.find('.fp-g-wrap').html(`<table class="fp-g-table"><thead>${head}</thead><tbody>${body}</tbody></table>`);
+                    paintCells();
+                    checkLinks();
+                };
+                const editCell = td => {
+                    if (td.classList.contains('fp-g-edit')) return;
+                    const f = byKey.get(td.dataset.f), i = +td.dataset.i;
+                    td.classList.add('fp-g-edit'); td.innerHTML = '';
+                    // A Dynamic Link cell searches the doctype its row points to.
+                    const t = targetOf(f, work[i]);
+                    const df = f.df.fieldtype === 'Dynamic Link' && t ? { ...this.editorDf(f.df), fieldtype: 'Link', options: t, only_select: 1 } : this.editorDf(f.df);
+                    const ctl = frappe.ui.form.make_control({ parent: $(td), df, render_input: true });
+                    const current = work[i][f.df.fieldname];
+                    // Text cells open empty with the old value as a hint, so typing replaces it like a spreadsheet.
+                    const typed = ['Link', 'Data'].includes(df.fieldtype);
+                    let touched = false;
+                    if (typed) ctl.$input.attr('placeholder', blank(current) ? '' : String(current)).on('input', () => { touched = true; });
+                    else this.setEditor(ctl, f.df, current);
+                    let closed = false;
+                    const close = () => {
+                        if (closed) return;
+                        closed = true;
+                        const v = typed ? (ctl.$input.val() || '') : this.readEditor(ctl, f.df);
+                        const keep = typed && !touched && !v;
+                        if (!keep && (!this.sameValue(v, current) || (f.df.fieldtype === 'Check' && +v !== +current))) edits[i][f.df.fieldname] = v;
+                        td.classList.remove('fp-g-edit');
+                        build(); paintCells(); checkLinks();
+                    };
+                    const $in = ctl.$input;
+                    $in.on('blur', () => setTimeout(() => { if (!$in.is(':focus')) close(); }, 250));
+                    $in.on('keydown', e => {
+                        if (e.key === 'Escape') { e.stopPropagation(); touched = false; $in.val(''); $in.blur(); }
+                        else if (e.key === 'Enter' && !$(td).find('.awesomplete ul:not([hidden]) li').length) { e.preventDefault(); $in.blur(); }
+                    });
+                    setTimeout(() => $in.focus(), 30);
+                };
+
+                $w.on('click', 'td.fp-g-cell', e => editCell(e.currentTarget));
+                $w.on('change', '.fp-g-pick', e => { const i = +e.target.dataset.i; include[i] = e.target.checked; $(e.target).closest('tr').toggleClass('fp-g-off', !include[i]); $w.find('.fp-g-all').prop('checked', include.every(Boolean)); summary(); });
+                $w.on('change', '.fp-g-all', e => { include.fill(e.target.checked); $w.find('.fp-g-pick').prop('checked', e.target.checked); $w.find('tbody tr').toggleClass('fp-g-off', !e.target.checked); summary(); });
+                $w.find('.fp-g-search').on('input', e => { filter = e.target.value.trim().toLowerCase(); render(); });
+
+                const counts = f => {
+                    const m = new Map();
+                    docs.forEach(doc => this.changeTargets(doc, f).forEach(row => { const v = shown(row[f.df.fieldname]); m.set(v, (m.get(v) || 0) + 1); }));
+                    return m;
+                };
+                const changed = () => { readChanges(); render(); };
+                const addRow = () => {
+                    $w.find('.fp-chg-head').show();
+                    const $row = $(`<div class="fp-chg-row"><div class="c-field"></div><div class="c-when"></div><div class="c-value"></div><button type="button" class="fp-chg-del" title="Remove">×</button></div>`).appendTo($w.find('.fp-chg-rows'));
+                    const r = { $row };
+                    const refresh = () => {
+                        const f = byKey.get(r.field.get_value());
+                        $row.find('.c-when, .c-value').empty(); r.when = r.value = null;
+                        if (!f) return changed();
+                        const m = counts(f);
+                        const unit = f.table ? 'row(s)' : 'record(s)';
+                        const whenOpts = [{ label: `Any value (${[...m.values()].reduce((a, b) => a + b, 0)} ${unit})`, value: '' }, ...[...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 50).map(([v, n]) => ({ label: `${v} (${n})`, value: v === '(empty)' ? '__empty__' : v }))];
+                        r.when = frappe.ui.form.make_control({ parent: $row.find('.c-when'), df: { fieldtype: 'Select', fieldname: 'when', options: whenOpts, onchange: changed }, render_input: true });
+                        r.value = frappe.ui.form.make_control({ parent: $row.find('.c-value'), df: { ...this.editorDf(f.df), onchange: changed }, render_input: true });
+                        if (f.table) $row.find('.c-when').append(`<div class="fp-chg-count">Applies to rows in ${esc(f.label.split(' › ')[0])}</div>`);
+                        changed();
+                    };
+                    r.field = frappe.ui.form.make_control({
+                        parent: $row.find('.c-field'),
+                        df: { fieldtype: 'Autocomplete', fieldname: 'field', placeholder: 'Pick a field', options: fields.map(f => ({ label: `${f.label} (${f.df.fieldname})`, value: f.key })), onchange: refresh },
+                        render_input: true
+                    });
+                    $row.find('.fp-chg-del').on('click', () => { rows.splice(rows.indexOf(r), 1); $row.remove(); if (!rows.length) $w.find('.fp-chg-head').hide(); changed(); });
+                    rows.push(r);
+                    setTimeout(() => r.field.$input && r.field.$input.focus(), 50);
+                };
+                $w.find('.fp-chg-add').on('click', e => { e.preventDefault(); addRow(); });
+                d.show();
+                render();
+            });
         },
 
         // Returns the records to write, in dependency order, or null if the user cancels.

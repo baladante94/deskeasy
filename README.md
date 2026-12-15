@@ -68,6 +68,8 @@ Move data between instances (e.g., Production to Local) without CSV imports.
 4. Go to another instance and click **Teleport > Paste Docs**.
 5. *DeskEasy handles dependency cleanup (removing `owner`, timestamps, etc.) automatically and maps `company` to the target site's default.*
 
+**Review before paste.** Paste opens the copied records as a grid, one row per record. Click any cell to edit it; Link cells search the site you're pasting into, so you can swap user A for user B or pick a different warehouse. Values that don't exist on this site show in red. Untick a record to leave it out. To change a field in every record at once, use **Change a field**: pick the field (child table columns too), optionally only where it has a certain value, and set the new value. Works within the same site as well, so it doubles as a quick data import without a spreadsheet, for example copying 20 user permissions from one user to another.
+
 If some records already exist on the target site, DeskEasy tells you which ones and lets you **Skip** them, **Update existing** (child tables are replaced), or **Insert as new copy**.
 
 **Linked records come along.** When you copy, DeskEasy also grabs the masters your records point to (Item, Item Group, UOM, Price List, Supplier Group and so on, up to three levels deep). On paste, the ones the target site doesn't have are created first, in the right order. Suppliers and customers come along when both sites name them by supplier or customer name. Users, roles, companies, accounts, cost centers, warehouses and transactions are never created this way.
