@@ -20,6 +20,16 @@
 
 DeskEasy injects a suite of power-user tools directly into the Frappe UI, saving you hours of time on debugging, data entry, and configuration. Every tool can be switched on or off from the extension popup.
 
+## 💡 What you can do with it
+
+- **Copy user permissions from one user to another in ERPNext:** select them in the User Permission list, copy, change the user once, paste. [Data Teleport](#5--data-teleport)
+- **Move custom fields between Frappe sites without fixtures:** copy them from the Custom Field list on one site and paste them on the other. [Data Teleport](#5--data-teleport)
+- **Copy items, customers or other records from one ERPNext site to another without CSV or Data Import:** the linked masters they need come along. [Data Teleport](#5--data-teleport)
+- **Compare and copy settings between dev, staging and production:** see only what differs and untick what you want to keep. [Data Teleport](#5--data-teleport)
+- **Find the fieldname of any field in ERPNext:** hover over it on the form. [X-Ray Specs](#1--x-ray-specs)
+- **Fill an ERPNext form with test data:** one shortcut, using your own AI key. [Magic Filler](#3--magic-filler-ai-powered)
+- **Open a linked record without leaving the form:** Alt+click the link. [Glance](#9--glance)
+
 ## 📸 Screenshots
 
 | | |
