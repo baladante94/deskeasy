@@ -1098,6 +1098,62 @@
         },
 
         // A linked record named by series or code gets its own name here; later records must link to that name.
+        // Up to 3 records on this site that look like the missing one: same tax ID / email, or a close name.
+        possibleMatches: async function(target, value, src, fetched = {}) {
+            if (!(await this.loadMeta(target))) return [];
+            const meta = frappe.get_meta(target);
+            const own = new Map(meta.fields.map(f => [f.fieldname, f]));
+            const titleField = meta.title_field && own.has(meta.title_field) ? meta.title_field : null;
+            // Series names (HR-EMP-00064) say nothing about the record, so only names that are the title count.
+            const nameIsTitle = !titleField || this.hasStableName(meta);
+            const fetchedTitle = Object.keys(fetched).filter(k => own.has(k) && ['Data', 'Small Text'].includes(own.get(k).fieldtype)).map(k => fetched[k]).find(v => typeof v === 'string' && /[a-z]/i.test(v));
+            const title = (titleField && src[titleField]) || fetchedTitle || (nameIsTitle ? value : null);
+            const ID_FIELDS = ['tax_id', 'gstin', 'pan', 'email_id', 'email', 'company_email', 'personal_email', 'prefered_email', 'mobile_no', 'cell_number'];
+            const ids = ID_FIELDS.filter(f => own.has(f) && src[f] && String(src[f]).trim().length >= 4);
+            const fields = ['name', ...(titleField ? [titleField] : []), ...ids];
+            const seen = new Map();
+            const add = (rows, reason) => (rows || []).forEach(r => { if (String(r.name) !== value && !(seen.has(r.name) && seen.get(r.name).reason)) seen.set(r.name, { r, reason }); });
+            try {
+                for (const f of ids) add(await frappe.db.get_list(target, { filters: { [f]: src[f] }, fields, limit: 5 }), `same ${__(own.get(f).label || f)}`);
+                const tokens = title ? this.normName(title).split(' ').filter(t => t.length >= 3).sort((a, b) => b.length - a.length).slice(0, 2) : [];
+                for (const tok of tokens) {
+                    const or = [...(nameIsTitle ? [['name', 'like', `%${tok}%`]] : []), ...(titleField ? [[titleField, 'like', `%${tok}%`]] : [])];
+                    add(await frappe.db.get_list(target, { or_filters: or, fields, limit: 30 }), null);
+                }
+            } catch (e) { return []; }
+            const out = [];
+            seen.forEach(({ r, reason }) => {
+                const label = (titleField && r[titleField]) || r.name;
+                if (reason) { out.push({ name: r.name, label, reason, score: 2 }); return; }
+                const score = Math.max(title ? this.nameScore(title, label) : 0, nameIsTitle ? this.nameScore(value, r.name) : 0);
+                if (score >= 0.8) out.push({ name: r.name, label, reason: score < 1 ? `${Math.round(score * 100)}% name match` : String(label).trim().toLowerCase() === String(title || value).trim().toLowerCase() ? 'same name' : 'same name, written differently', score });
+            });
+            return out.sort((a, b) => b.score - a.score).slice(0, 3);
+        },
+
+        // Lowercase, no punctuation, no company suffix, no " - ABBR" company tail: "ABC Trading Ltd." → "abc trading".
+        normName: function(s) {
+            const STOP = new Set(['ltd', 'limited', 'pvt', 'private', 'llp', 'llc', 'inc', 'co', 'company', 'corp', 'corporation', 'plc', 'the', 'mr', 'mrs', 'ms', 'dr']);
+            return String(s || '').replace(/\s+-\s+[A-Z0-9]{1,8}$/, '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9\u0080-\uffff]+/g, ' ')
+                .split(' ').filter(w => w && !STOP.has(w)).join(' ');
+        },
+
+        nameScore: function(a, b) {
+            const x = this.normName(a), y = this.normName(b);
+            if (!x || !y) return 0;
+            if (x === y) return 1;
+            const ratio = (p, q) => {
+                const d = Array.from({ length: q.length + 1 }, (_, j) => j);
+                for (let i = 1; i <= p.length; i++) {
+                    let prev = d[0]; d[0] = i;
+                    for (let j = 1; j <= q.length; j++) { const t = d[j]; d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (p[i - 1] === q[j - 1] ? 0 : 1)); prev = t; }
+                }
+                return 1 - d[q.length] / Math.max(p.length, q.length);
+            };
+            const sorted = v => v.split(' ').sort().join(' ');
+            return Math.max(ratio(x, y), ratio(sorted(x), sorted(y)));
+        },
+
         // A child row is built around a link when it is mandatory or other columns fetch from it (Employee → Employee Name).
         isRowKey: function(childType, df) {
             if (df.reqd) return true;
@@ -1157,7 +1213,8 @@
                 d.get_primary_btn().prop('disabled', on);
                 d.$wrapper.find('.fp-prog-retry').prop('disabled', on);
             };
-            d.onhide = () => { if (finished && onClose) onClose(); };
+            let closed = false, reopening = false;
+            d.onhide = () => { if (reopening) return; closed = true; if (finished && onClose) onClose(); };
             d.show();
             busy(true);
             paint();
@@ -1169,10 +1226,14 @@
                     const $row = $(`<div class="fp-prog-fail"><div><b>${esc(label)}</b><div class="small">${reason}</div></div></div>`).appendTo($w.find('.fp-prog-fails'));
                     if (!openForm) return;
                     $(`<button class="btn btn-xs btn-default" style="flex:none">Open in form</button>`).appendTo($row).on('click', async () => {
-                        d.hide();
+                        reopening = true; d.hide();
                         const saved = await openForm();
-                        if (saved) { $row.remove(); bad--; ok++; paint(); }
+                        if (saved) {
+                            $row.remove(); bad--; ok++; paint();
+                            if (finished && !bad) { $w.find('.fp-prog-label').text('All done.'); d.$wrapper.find('.fp-prog-retry').remove(); }
+                        }
                         d.show();
+                        reopening = false;
                     });
                 },
                 // Runs the failed ones again; their old failure rows go away.
@@ -1183,7 +1244,7 @@
                     $w.find('.fp-prog-count').append(`<div class="text-muted" style="margin-top:4px">${esc(text)}.</div>`);
                     busy(false);
                     if (retry) $(`<button class="btn btn-sm btn-default fp-prog-retry" style="margin-right:8px">Retry failed</button>`).insertBefore(d.get_primary_btn()).on('click', retry);
-                    if (!d.display) frappe.show_alert(`📦 ${text}`);
+                    if (closed) frappe.show_alert(`📦 ${text}`);
                 }
             };
         },
@@ -1278,6 +1339,8 @@
             const linkSeen = new Map();
             const open = new Set();
             const dropped = new Set();
+            const matches = new Map();
+            const matchAsked = new Set();
             const bundled = new Set(deps.map(dep => `${dep.doctype}\u0000${dep.name}`));
             const rows = [];
             let changes = [], work = docs, cols = [], filter = '';
@@ -1315,6 +1378,7 @@
                 .fp-g-mini thead th{position:static}
                 .fp-g-deps{margin-top:6px;display:none}
                 .fp-g-drop td{text-decoration:line-through;opacity:.45}
+                .fp-g-maybe{margin-left:6px;padding:0 6px;border-radius:8px;background:rgba(236,172,75,.22);color:var(--yellow-800,#8a5a00);font-size:11px}
                 .fp-g-menu{position:absolute;z-index:1060;width:320px;background:var(--fg-color,#fff);border:1px solid var(--border-color);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.15);padding:4px;font-size:12px}
                 .fp-g-menu-head{padding:6px 8px;color:var(--text-muted);border-bottom:1px solid var(--border-color);margin-bottom:2px;word-break:break-word}
                 .fp-g-menu-item{padding:6px 8px;border-radius:5px;cursor:pointer}
@@ -1395,7 +1459,9 @@
                     if (f.df.fieldtype === 'Check') return +v ? '✓' : '';
                     if (blank(v)) return '<span class="fp-g-empty">–</span>';
                     const st = linkState(f, row);
-                    return `<span class="${st ? `fp-g-${st}` : ''}" title="${esc(String(v))}${st === 'new' ? ' (came with the copy, will be created)' : st === 'miss' ? ' (not on this site)' : ''}">${esc(String(v))}</span>`;
+                    const maybe = st && matches.get(linkKey(targetOf(f, row), v));
+                    return `<span class="${st ? `fp-g-${st}` : ''}" title="${esc(String(v))}${st === 'new' ? ' (came with the copy, will be created)' : st === 'miss' ? ' (not on this site)' : ''}">${esc(String(v))}</span>`
+                        + (maybe ? `<span class="fp-g-maybe" title="Possible match on this site: ${esc(String(maybe[0].label))} (${esc(maybe[0].reason)}). Click the value to use it.">≈ ${esc(String(maybe[0].label))}</span>` : '');
                 };
                 const tableFields = t => fields.filter(f => f.table === t.fieldname);
                 const tables = meta.fields.filter(df => df.fieldtype === 'Table');
@@ -1411,14 +1477,40 @@
                         const v = row[f.df.fieldname], t = targetOf(f, row);
                         if (t && !blank(v) && !linkSeen.has(linkKey(t, v))) (want.get(t) || want.set(t, new Set()).get(t)).add(String(v));
                     }));
+                    if (want.size) {
+                        await Promise.all([...want].map(async ([target, vals]) => {
+                            const list = [...vals];
+                            let found = [];
+                            try { found = await frappe.db.get_list(target, { filters: { name: ['in', list] }, pluck: 'name', limit: list.length }); }
+                            catch (e) { list.forEach(v => linkSeen.set(linkKey(target, v), true)); return; }
+                            const have = new Set(found.map(String));
+                            list.forEach(v => linkSeen.set(linkKey(target, v), have.has(v)));
+                        }));
+                        paintCells();
+                    }
+                    findPossible();
+                };
+                // A value not found by name may still be here under another name ("ABC Trading Ltd" vs "ABC Trading Limited").
+                const findPossible = async () => {
+                    const want = new Map();
+                    work.forEach(doc => eachCell(doc, (f, row) => {
+                        const v = row[f.df.fieldname], t = targetOf(f, row);
+                        if (!t || t === 'DocType' || blank(v)) return;
+                        const k = linkKey(t, v);
+                        if (linkSeen.get(k) !== false || matchAsked.has(k)) return;
+                        const w = want.get(k) || want.set(k, { target: t, value: String(v), fetched: {} }).get(k);
+                        // Columns the row fetched from this link (customer_name from customer) say what the record is called.
+                        frappe.get_meta(f.table ? f.childType : doctype).fields.forEach(x => {
+                            const [src, col] = (x.fetch_from || '').split('.');
+                            if (src === f.df.fieldname && col && !blank(row[x.fieldname])) w.fetched[col] = row[x.fieldname];
+                        });
+                    }));
                     if (!want.size) return;
-                    await Promise.all([...want].map(async ([target, vals]) => {
-                        const list = [...vals];
-                        let found = [];
-                        try { found = await frappe.db.get_list(target, { filters: { name: ['in', list] }, pluck: 'name', limit: list.length }); }
-                        catch (e) { list.forEach(v => linkSeen.set(linkKey(target, v), true)); return; }
-                        const have = new Set(found.map(String));
-                        list.forEach(v => linkSeen.set(linkKey(target, v), have.has(v)));
+                    want.forEach((_, k) => matchAsked.add(k));
+                    await Promise.all([...want].map(async ([k, w]) => {
+                        const dep = deps.find(x => x.doctype === w.target && String(x.name) === w.value);
+                        const found = await this.possibleMatches(w.target, w.value, { ...w.fetched, ...(dep || {}) }, w.fetched);
+                        if (found.length) matches.set(k, found);
                     }));
                     paintCells();
                 };
@@ -1444,7 +1536,12 @@
                     }, i));
                     const left = [...dropped].filter(k => include[+k.split('|')[0]]).length;
                     $w.find('.fp-g-deps').css('display', offered.size ? 'block' : 'none').find('.fp-g-deps-n').text(offered.size);
-                    $w.find('.fp-g-sum').text(`Pasting ${n} of ${docs.length} record(s). ${edited} value(s) changed.` + (left ? ` ${left} child row(s) left out.` : '') + (coming.size ? ` ${coming.size} linked record(s) will be created.` : '') + (missing ? ` ${missing} value(s) not on this site, click a red cell to pick one that is.` : ''));
+                    const maybes = new Set();
+                    work.forEach((doc, i) => include[i] && eachCell(doc, (f, row) => {
+                        const t = targetOf(f, row), k = t && linkKey(t, row[f.df.fieldname]);
+                        if (k && linkState(f, row) && matches.has(k)) maybes.add(k);
+                    }, i));
+                    $w.find('.fp-g-sum').text(`Pasting ${n} of ${docs.length} record(s). ${edited} value(s) changed.` + (maybes.size ? ` ≈ ${maybes.size} value(s) may already be on this site under another name, click to check.` : '') + (left ? ` ${left} child row(s) left out.` : '') + (coming.size ? ` ${coming.size} linked record(s) will be created.` : '') + (missing ? ` ${missing} value(s) not on this site, click a red cell to pick one that is.` : ''));
                     d.set_primary_action(`Continue with ${n}`, d.primary_action);
                 };
                 const paintCells = () => {
@@ -1456,15 +1553,16 @@
                     $w.find('td.fp-g-tbl').each((_, td) => {
                         const i = +td.dataset.i, t = tables.find(x => x.fieldname === td.dataset.t);
                         const list = work[i][t.fieldname] || [];
-                        let miss = 0, comes = 0, chg = 0;
+                        let miss = 0, comes = 0, chg = 0, maybe = 0;
                         const gone = list.filter((_, j) => isDropped(i, t.fieldname, j)).length;
                         list.forEach((row, j) => !isDropped(i, t.fieldname, j) && tableFields(t).forEach(f => {
                             const st = linkState(f, row);
                             if (st === 'miss') miss++; else if (st === 'new') comes++;
+                            if (st && matches.has(linkKey(targetOf(f, row), row[f.df.fieldname]))) maybe++;
                             if (!this.sameValue(row[f.df.fieldname], valOf(docs, i, f, j))) chg++;
                         }));
-                        const dot = miss ? 'var(--red-500,#e24c4c)' : comes ? 'var(--green-500,#30a66d)' : '';
-                        const tip = miss ? `${miss} value(s) not on this site` : comes ? `${comes} linked value(s) will be created` : '';
+                        const dot = miss ? 'var(--red-500,#e24c4c)' : maybe ? 'var(--yellow-500,#ecac4b)' : comes ? 'var(--green-500,#30a66d)' : '';
+                        const tip = [miss && `${miss} value(s) not on this site`, maybe && `${maybe} may already be here under another name`, comes && `${comes} linked value(s) will be created`].filter(Boolean).join(', ');
                         td.innerHTML = list.length ? `${open.has(`${i}|${t.fieldname}`) ? '▾' : '▸'} ${list.length - gone} row(s)${gone ? `, ${gone} left out` : ''}${dot ? `<span class="fp-g-dot" style="background:${dot}"></span>` : ''}` : '<span class="fp-g-empty">–</span>';
                         td.title = tip;
                         td.classList.toggle('fp-g-chg', chg > 0 || gone > 0);
@@ -1555,7 +1653,9 @@
                     const recs = [...new Set(hits.map(h => h.i))];
                     const mandatoryTop = hits.some(h => !h.f.table && h.f.df.reqd);
                     const where = `${hits.length} cell(s) in ${recs.length} record(s)`;
+                    const found = matches.get(linkKey(target, value)) || [];
                     const items = [
+                        ...found.map((m, x) => [`m${x}`, `✅ Use ${esc(String(m.label))}${String(m.label) !== String(m.name) ? ` <span class="text-muted">(${esc(String(m.name))})</span>` : ''}`, `Possible match: ${esc(m.reason)}. Uses it in all ${where}`]),
                         ['pick', `🔎 Pick a ${esc(__(target))} on this site`, `Uses it in all ${where}`],
                         ...(mandatoryTop ? [] : [['empty', '⌫ Leave empty', `Clears all ${where}. Child rows built around it are left out`]]),
                         ['skip', '⏭ Skip records using it', `Unticks ${recs.length} record(s)`],
@@ -1569,6 +1669,7 @@
                         const k = ev.currentTarget.dataset.k;
                         closeMenu();
                         if (k === 'one') return editCell(td);
+                        if (k[0] === 'm') return setAll(hits, found[+k.slice(1)].name);
                         if (k === 'skip') { recs.forEach(x => { include[x] = false; }); return render(); }
                         if (k === 'empty') {
                             const drops = h => h.f.table && this.isRowKey(h.f.childType, h.f.df);
